@@ -1,0 +1,20 @@
+name: Build IPA
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and package
+        run: |
+          APP=Payload/PoseTest.app
+          mkdir -p $APP
+          xcrun -sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-ios17.0 PoseTest.swift -o $APP/PoseTest
+          cp Info.plist $APP/
+          zip -r PoseTest.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PoseTest
+          path: PoseTest.ipa
