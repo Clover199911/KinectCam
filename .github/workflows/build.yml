@@ -14,7 +14,8 @@ jobs:
           curl -fL -o pose_landmarker_lite.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task
           xcodegen generate
           pod install --repo-update
-          xcodebuild -workspace PoseTest.xcworkspace -scheme PoseTest -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -workspace PoseTest.xcworkspace -scheme PoseTest -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build > xcodebuild.log 2>&1 || { grep -E -A3 "error:|^ld:|Undefined symbols|Missing path" xcodebuild.log | head -60; exit 1; }
+          echo "Build succeeded"
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/PoseTest.app Payload/
           zip -ry PoseTest.ipa Payload
