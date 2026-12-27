@@ -11,6 +11,7 @@ jobs:
         run: |
           brew install xcodegen
           curl -fL -o pose_landmarker_full.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+          curl -fL -o pose_landmarker_lite.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task
           xcodegen generate
           pod install --repo-update
           xcodebuild -workspace PoseTest.xcworkspace -scheme PoseTest -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
