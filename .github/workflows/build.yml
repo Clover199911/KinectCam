@@ -9,11 +9,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile and package
         run: |
-          APP=Payload/PoseTest.app
-          mkdir -p $APP
-          xcrun -sdk iphoneos swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-ios17.0 PoseTest.swift -o $APP/PoseTest
-          cp Info.plist $APP/
-          zip -r PoseTest.ipa Payload
+          brew install xcodegen
+          curl -fL -o pose_landmarker_full.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+          xcodegen generate
+          pod install --repo-update
+          xcodebuild -workspace PoseTest.xcworkspace -scheme PoseTest -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/PoseTest.app Payload/
+          zip -ry PoseTest.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: PoseTest
