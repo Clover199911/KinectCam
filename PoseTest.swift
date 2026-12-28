@@ -2,6 +2,8 @@ import SwiftUI
 import AVFoundation
 import MediaPipeTasksVision
 import Network
+import simd
+import Darwin
 
 @main
 struct PoseTestApp: App {
@@ -22,7 +24,7 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
     private let stats = UILabel()
     private let lens = UISegmentedControl(items: ["0.5x", "1x", "LiDAR"])
     private let model = UISegmentedControl(items: ["Accurate", "Fast"])
-    private let outline = UISegmentedControl(items: ["Real outline", "Simple"])
+    private let outline = UISegmentedControl(items: ["Detailed", "Smooth", "No body"])
     private let bar = UIStackView()
     private var link: NWConnection?
     private var ip = ""
@@ -35,7 +37,17 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
     private var synchronizer: AVCaptureDataOutputSynchronizer?
     private var videoOutput: AVCaptureVideoDataOutput?
     private var depthOutput: AVCaptureDepthDataOutput?
-    private var useOutline = true
+    private var style = 0 // 0 detailed, 1 smooth, 2 off
+    private var mirror = true
+    private let body = CAShapeLayer(), bones = CAShapeLayer()
+    private var usbServer: NWListener?
+    private var usb: NWConnection?
+    private var usbBusy = false
+    private var fov: Float = 70
+    private var measured = 0
+    private var hipM: Float?
+    private var depthSize = "NO DEPTH"
+    private var log = ["time,fps,ms,dist_m,depth,lidar_joints,heat,link"]
     private var frames = 0
     private var totalMs = 0.0
     private var lastReport = CACurrentMediaTime()
@@ -46,23 +58,53 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
         preview.videoGravity = .resizeAspect
         view.layer.addSublayer(preview)
         dots.fillColor = UIColor.green.cgColor
+        body.fillColor = UIColor.cyan.withAlphaComponent(0.35).cgColor
+        bones.strokeColor = UIColor.yellow.cgColor
+        bones.lineWidth = 3
+        view.layer.addSublayer(body)
+        view.layer.addSublayer(bones)
         view.layer.addSublayer(dots)
+        stats.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         stats.numberOfLines = 0
         stats.textColor = .white
         stats.backgroundColor = UIColor.black.withAlphaComponent(0.6)
         view.addSubview(stats)
         // First launch: 1x, Accurate, Simple. After that: your last choices
-        UserDefaults.standard.register(defaults: ["set0": 1, "set1": 0, "set2": 1])
+        UserDefaults.standard.register(defaults: ["v2set0": 0, "v2set1": 0, "v2set2": 0, "mirror": true])
         for (n, control) in [lens, model, outline].enumerated() {
-            control.selectedSegmentIndex = UserDefaults.standard.integer(forKey: "set\(n)")
+            control.selectedSegmentIndex = UserDefaults.standard.integer(forKey: "v2set\(n)")
             control.backgroundColor = .lightGray
             control.addTarget(self, action: #selector(picked), for: .valueChanged)
             bar.addArrangedSubview(control)
         }
-        bar.spacing = 12
+        bar.axis = .vertical
+        bar.alignment = .center
+        bar.spacing = 8
+        mirror = UserDefaults.standard.bool(forKey: "mirror")
+        let buttons = UIStackView()
+        buttons.spacing = 12
+        func button(_ title: String, _ run: @escaping (UIButton) -> Void) {
+            var look = UIButton.Configuration.filled()
+            look.title = title
+            buttons.addArrangedSubview(UIButton(configuration: look, primaryAction: UIAction { a in run(a.sender as! UIButton) }))
+        }
+        button(mirror ? "Mirror ON" : "Mirror OFF") { b in
+            let on = !UserDefaults.standard.bool(forKey: "mirror")
+            UserDefaults.standard.set(on, forKey: "mirror")
+            b.configuration?.title = on ? "Mirror ON" : "Mirror OFF"
+            self.changed()
+        }
+        button("Find laptop") { _ in self.find() }
+        button("Type IP") { _ in self.askIP(self.ip, "") }
+        button("Share log") { _ in
+            self.wake()
+            self.present(UIActivityViewController(activityItems: [self.log.joined(separator: "\n")], applicationActivities: nil), animated: true)
+        }
+        bar.addArrangedSubview(buttons)
         view.addSubview(bar)
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(wake)))
         UIApplication.shared.isIdleTimerDisabled = true
+        listenUSB()
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.dim() }
         NotificationCenter.default.addObserver(self, selector: #selector(reconnect), name: UIApplication.didBecomeActiveNotification, object: nil)
         AVCaptureDevice.requestAccess(for: .video) { ok in
@@ -72,29 +114,30 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
 
     @objc private func picked() {
         for (n, control) in [lens, model, outline].enumerated() {
-            UserDefaults.standard.set(control.selectedSegmentIndex, forKey: "set\(n)")
+            UserDefaults.standard.set(control.selectedSegmentIndex, forKey: "v2set\(n)")
         }
         changed()
     }
 
     @objc private func changed() {
         lastTouch = CACurrentMediaTime()
-        let l = lens.selectedSegmentIndex, fast = model.selectedSegmentIndex == 1, real = outline.selectedSegmentIndex == 0
-        queue.async { self.configure(l, fast, real) }
+        let l = lens.selectedSegmentIndex, fast = model.selectedSegmentIndex == 1, look = outline.selectedSegmentIndex, flip = UserDefaults.standard.bool(forKey: "mirror")
+        queue.async { self.mirror = flip; self.configure(l, fast, look) }
     }
 
-    private func configure(_ lensIndex: Int, _ fast: Bool, _ real: Bool) {
+    private func configure(_ lensIndex: Int, _ fast: Bool, _ look: Int) {
         session.stopRunning()
         depth = nil
         synchronizer = nil
         depthOutput = nil
-        useOutline = real
+        style = look
+        depthSize = "NO DEPTH"
         let options = PoseLandmarkerOptions()
         options.baseOptions.modelAssetPath = Bundle.main.path(forResource: fast ? "pose_landmarker_lite" : "pose_landmarker_full", ofType: "task") ?? ""
         options.baseOptions.delegate = .GPU
         options.runningMode = .video
-        options.numPoses = 2
-        options.shouldOutputSegmentationMasks = real
+        options.numPoses = 1
+        options.shouldOutputSegmentationMasks = look == 0
         landmarker = try? PoseLandmarker(options: options)
 
         session.beginConfiguration()
@@ -128,6 +171,11 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
         }
         session.commitConfiguration()
         if (try? cam.lockForConfiguration()) != nil {
+            fov = cam.activeFormat.videoFieldOfView
+            let formats = cam.activeFormat.supportedDepthDataFormats
+            if lensIndex == 2, let f = formats.last(where: { CMFormatDescriptionGetMediaSubType($0.formatDescription) == kCVPixelFormatType_DepthFloat32 }) ?? formats.last {
+                cam.activeDepthDataFormat = f
+            }
             cam.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
             cam.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
             cam.unlockForConfiguration()
@@ -197,11 +245,13 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
             self.ip = text
             self.reconnect()
         })
+        box.addAction(UIAlertAction(title: "Use cable", style: .cancel) { _ in self.listenUSB() })
         present(box, animated: true)
     }
 
     @objc private func reconnect() {
         let address = ip
+        listenUSB()
         if address.isEmpty { return }
         queue.async {
             self.link?.cancel()
@@ -232,51 +282,182 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
         }
     }
 
-    // Shrinks a person's outline to 96 x 54 black/white dots
-    private func pack(_ mask: Mask) -> String {
-        let source = mask.float32Data
-        var bytes = [UInt8](repeating: 0, count: 648)
-        for y in 0..<54 {
-            for x in 0..<96 where source[(y * mask.height / 54) * mask.width + x * mask.width / 96] > 0.5 {
-                let i = y * 96 + x
-                bytes[i / 8] |= UInt8(128 >> (i % 8))
+    // USB: the laptop script connects to this port through the cable
+    private func listenUSB() {
+        queue.async {
+            if self.usbServer?.state == .ready { return }
+            self.usbServer?.cancel()
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            self.usbServer = try? NWListener(using: NWParameters(tls: nil, tcp: tcp), on: 5056)
+            self.usbServer?.newConnectionHandler = { c in
+                self.usb?.cancel()
+                self.usb = c
+                self.usbBusy = false
+                c.start(queue: self.queue)
+            }
+            self.usbServer?.start(queue: self.queue)
+        }
+    }
+
+    private func transmit(_ message: String) {
+        guard let cable = usb else {
+            link?.send(content: Data(message.utf8), completion: .idempotent)
+            return
+        }
+        if usbBusy { return } // drop a frame rather than build up lag
+        usbBusy = true
+        cable.send(content: Data((message + "\n").utf8), completion: .contentProcessed { error in
+            guard cable === self.usb else { return }
+            self.usbBusy = false
+            if error == nil { self.lastReply = CACurrentMediaTime() } else { cable.cancel(); self.usb = nil }
+        })
+    }
+
+    // Asks every address on the local network; only the laptop program answers
+    private func find() {
+        stats.text = " Searching for laptop..."
+        DispatchQueue.global().async {
+            var list: UnsafeMutablePointer<ifaddrs>?
+            var bases: [String] = []
+            if getifaddrs(&list) == 0 {
+                var item = list
+                while let i = item?.pointee {
+                    item = i.ifa_next
+                    let name = String(cString: i.ifa_name)
+                    guard name.hasPrefix("en") || name.hasPrefix("bridge"), let a = i.ifa_addr, a.pointee.sa_family == UInt8(AF_INET) else { continue }
+                    let ip4 = a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { String(cString: inet_ntoa($0.pointee.sin_addr)) }
+                    bases.append(ip4.split(separator: ".").dropLast().joined(separator: "."))
+                }
+                freeifaddrs(list)
+            }
+            let sock = socket(AF_INET, SOCK_DGRAM, 0)
+            defer { close(sock) }
+            var wait = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+            let hello = Array("M2;1.7778;".utf8)
+            for base in bases {
+                for host in 1...254 {
+                    var to = sockaddr_in()
+                    to.sin_family = sa_family_t(AF_INET)
+                    to.sin_port = UInt16(5055).bigEndian
+                    to.sin_addr.s_addr = inet_addr("\(base).\(host)")
+                    _ = withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        sendto(sock, hello, hello.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+                    usleep(1000)
+                }
+            }
+            var from = sockaddr_in()
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var answer = [UInt8](repeating: 0, count: 16)
+            let got = withUnsafeMutablePointer(to: &from) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                recvfrom(sock, &answer, 16, 0, $0, &size) } }
+            let found = got > 0 ? String(cString: inet_ntoa(from.sin_addr)) : nil
+            DispatchQueue.main.async {
+                if let found = found {
+                    UserDefaults.standard.set(found, forKey: "ip")
+                    self.ip = found
+                    self.reconnect()
+                    self.stats.text = " Laptop found: " + found
+                } else {
+                    self.stats.text = " Laptop not found. Is tracking started?"
+                }
             }
         }
-        return Data(bytes).base64EncodedString()
+    }
+
+    // Mirroring also swaps left and right joints, like a real Kinect view
+    private func twin(_ i: Int) -> Int {
+        if !mirror || i == 0 { return i }
+        if i <= 6 { return i <= 3 ? i + 3 : i - 3 }
+        return i % 2 == 1 ? i + 1 : i - 1
+    }
+
+    // 96 x 54 body picture: the camera's outline, or a smooth body drawn from the joints
+    private func cells(_ result: PoseLandmarkerResult, _ pts: [SIMD2<Float>]) -> [Bool] {
+        var grid = [Bool](repeating: false, count: 5184)
+        if style == 0, let mask = result.segmentationMasks.first {
+            let source = mask.float32Data
+            for y in 0..<54 {
+                for x in 0..<96 {
+                    let sx = (mirror ? 95 - x : x) * mask.width / 96
+                    grid[y * 96 + x] = source[(y * mask.height / 54) * mask.width + sx] > 0.5
+                }
+            }
+        } else if style == 1, pts.count == 33 {
+            let p = pts.map { $0 * SIMD2<Float>(96, 54) }
+            let chest = (p[11] + p[12]) / 2, hips = (p[23] + p[24]) / 2
+            let size = max(simd_distance(chest, hips), 6)
+            var parts: [(SIMD2<Float>, SIMD2<Float>, Float)] = [(p[0], p[0], 0.28), (p[0], chest, 0.12), (chest, hips, 0.3),
+                (p[11], p[23], 0.18), (p[12], p[24], 0.18), (p[11], p[12], 0.16), (p[23], p[24], 0.18)]
+            for (a, b) in [(11, 13), (13, 15), (12, 14), (14, 16), (15, 19), (16, 20)] { parts.append((p[a], p[b], 0.11)) }
+            for (a, b) in [(23, 25), (25, 27), (24, 26), (26, 28), (27, 31), (28, 32)] { parts.append((p[a], p[b], 0.14)) }
+            for i in 0..<5184 {
+                let c = SIMD2<Float>(Float(i % 96) + 0.5, Float(i / 96) + 0.5)
+                grid[i] = parts.contains { part in
+                    let (a, b, r) = part
+                    let ab = b - a
+                    let t = max(0, min(1, simd_dot(c - a, ab) / max(simd_length_squared(ab), 0.001)))
+                    return simd_distance(c, a + ab * t) < r * size
+                }
+            }
+        }
+        return grid
     }
 
     // Sends every frame, even with nobody in view, so the link never drops
-    private func send(_ result: PoseLandmarkerResult, _ aspect: Double) {
-        var people: [String] = []
-        for (n, flat) in result.landmarks.enumerated() where n < result.worldLandmarks.count {
-            var values: [String] = []
-            for p in flat {
-                values += [p.x, p.y, p.z, p.visibility?.floatValue ?? 0].map { String(format: "%.4f", $0) }
-            }
-            let hipDepth = flat.count > 24 ? metres((flat[23].x + flat[24].x) / 2, (flat[23].y + flat[24].y) / 2) : nil
-            for (i, p) in result.worldLandmarks[n].enumerated() {
-                var z = p.z
-                // With LiDAR, use the measured depth when it is believable
-                // Hidden joints and odd readings keep the camera's own estimate
-                if let hip = hipDepth, (p.visibility?.floatValue ?? 0) > 0.6,
-                   let d = metres(flat[i].x, flat[i].y), abs((d - hip) - p.z) < 0.4 {
-                    z = 0.3 * p.z + 0.7 * (d - hip)
-                }
-                values += [p.x, p.y, z, p.visibility?.floatValue ?? 0].map { String(format: "%.3f", $0) }
-            }
-            var text = values.joined(separator: ",")
-            if useOutline, n < result.segmentationMasks.count { text += "~" + pack(result.segmentationMasks[n]) }
-            people.append(text)
+    private func send(_ result: PoseLandmarkerResult, _ w: Double, _ h: Double) -> ([SIMD2<Float>], [Float], [Bool]) {
+        var message = String(format: "M2;%.4f;", w / h)
+        measured = 0
+        hipM = nil
+        guard let flat = result.landmarks.first, let world = result.worldLandmarks.first, flat.count == 33, world.count == 33 else {
+            transmit(message)
+            return ([], [], [])
         }
-        let message = String(format: "M2;%.4f;", aspect) + people.joined(separator: "|")
-        link?.send(content: Data(message.utf8), completion: .idempotent)
+        let hip = metres((flat[23].x + flat[24].x) / 2, (flat[23].y + flat[24].y) / 2)
+        hipM = hip
+        var first: [String] = [], second: [String] = []
+        var points: [SIMD2<Float>] = [], seen: [Float] = []
+        for i in 0..<33 {
+            let p = flat[twin(i)], q = world[twin(i)]
+            let x = mirror ? 1 - p.x : p.x, v = p.visibility?.floatValue ?? 0
+            var z = q.z
+            if let hip = hip, v > 0.6, let d = metres(p.x, p.y), abs((d - hip) - q.z) < 0.4 {
+                z = 0.3 * q.z + 0.7 * (d - hip)
+                measured += 1
+            }
+            first += [x, p.y, p.z, v].map { String(format: "%.4f", $0) }
+            second += [mirror ? -q.x : q.x, q.y, z, v].map { String(format: "%.3f", $0) }
+            points.append(SIMD2<Float>(x, p.y))
+            seen.append(v)
+        }
+        let grid = cells(result, points)
+        message += (first + second).joined(separator: ",")
+        if style != 2 {
+            var bytes = [UInt8](repeating: 0, count: 648)
+            for i in 0..<5184 where grid[i] { bytes[i / 8] |= UInt8(128 >> (i % 8)) }
+            message += "~" + Data(bytes).base64EncodedString()
+        }
+        transmit(message)
+        return (points, seen, grid)
+    }
+
+    // Distance from LiDAR, otherwise estimated from how big the torso looks
+    private func distance(_ result: PoseLandmarkerResult, _ w: Float, _ h: Float) -> Float? {
+        if let hip = hipM { return hip }
+        guard let f = result.landmarks.first, let m = result.worldLandmarks.first, f.count == 33, m.count == 33 else { return nil }
+        let real = simd_length(SIMD2<Float>(m[11].x + m[12].x - m[23].x - m[24].x, m[11].y + m[12].y - m[23].y - m[24].y)) / 2
+        let pixels = simd_length(SIMD2<Float>((f[11].x + f[12].x - f[23].x - f[24].x) * w, (f[11].y + f[12].y - f[23].y - f[24].y) * h)) / 2
+        return pixels > 1 ? max(w, h) / 2 / tan(fov * .pi / 360) * real / pixels : nil
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         preview.frame = view.bounds
         dots.frame = view.bounds
-        stats.frame = CGRect(x: 60, y: 16, width: 230, height: 110)
+        body.frame = view.bounds
+        bones.frame = view.bounds
+        stats.frame = CGRect(x: 60, y: 16, width: 320, height: 150)
         let size = bar.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         bar.frame = CGRect(x: (view.bounds.width - size.width) / 2, y: view.bounds.height - size.height - 24, width: size.width, height: size.height)
     }
@@ -293,14 +474,19 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        // Turn the picture upright before detection (phone upright or on its side)
         let angle = rotation?.videoRotationAngleForHorizonLevelCapture ?? 90
         if connection.videoRotationAngle != angle, connection.isVideoRotationAngleSupported(angle) {
             connection.videoRotationAngle = angle
             return
         }
-        if preview.connection?.videoRotationAngle != angle {
-            DispatchQueue.main.async { self.preview.connection?.videoRotationAngle = angle }
+        let flip = mirror
+        DispatchQueue.main.async {
+            guard let p = self.preview.connection else { return }
+            if p.videoRotationAngle != angle { p.videoRotationAngle = angle }
+            if p.isVideoMirroringSupported {
+                p.automaticallyAdjustsVideoMirroring = false
+                p.isVideoMirrored = flip
+            }
         }
         let begin = CACurrentMediaTime()
         let time = Int(CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds * 1000)
@@ -309,27 +495,37 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
               let result = try? landmarker.detect(videoFrame: image, timestampInMilliseconds: time) else { return }
         totalMs += (CACurrentMediaTime() - begin) * 1000
         frames += 1
-        send(result, Double(CVPixelBufferGetWidth(picture)) / Double(CVPixelBufferGetHeight(picture)))
+        let w = CVPixelBufferGetWidth(picture), h = CVPixelBufferGetHeight(picture)
+        let (points, seen, grid) = send(result, Double(w), Double(h))
+        if let map = depth { depthSize = "\(CVPixelBufferGetWidth(map))x\(CVPixelBufferGetHeight(map))" } else { depthSize = "NO DEPTH" }
 
-        let people = result.landmarks
-        var points: [CGPoint] = []
-        for p in people.flatMap({ $0 }) where (p.visibility?.floatValue ?? 0) > 0.5 {
-            let x = CGFloat(p.x), y = CGFloat(p.y)
-            switch Int(angle) {
-            case 0: points.append(CGPoint(x: x, y: y))
-            case 180: points.append(CGPoint(x: 1 - x, y: 1 - y))
-            case 270: points.append(CGPoint(x: 1 - y, y: x))
-            default: points.append(CGPoint(x: y, y: 1 - x))
-            }
+        var warning = "Nobody in view"
+        if points.count == 33 {
+            func gone(_ i: Int) -> Bool { seen[i] < 0.5 || points[i].x < 0.02 || points[i].x > 0.98 || points[i].y < 0.02 || points[i].y > 0.98 }
+            var missing: [String] = []
+            if gone(0) { missing.append("head") }
+            if gone(15) || gone(16) { missing.append("hands") }
+            if gone(27) || gone(28) { missing.append("feet") }
+            warning = missing.isEmpty ? "Whole body in view" : "CHECK: " + missing.joined(separator: ", ") + " not visible"
         }
 
         var report: String?
         let elapsed = begin - lastReport
         if elapsed >= 1 {
-            report = String(format: " FPS: %.0f\n Detection: %.1f ms\n People: %d\n Heat: ",
-                            Double(frames) / elapsed, totalMs / Double(frames), people.count) + heat() + (CACurrentMediaTime() - lastReply < 2 ? "\n Laptop: connected" : "\n Laptop: NOT connected")
-            // Too slow: drop the real outline first, which does not affect scores
-            if useOutline, totalMs / Double(frames) > 30 {
+            let fps = Double(frames) / elapsed, ms = totalMs / Double(frames)
+            let far = distance(result, Float(w), Float(h)).map { String(format: "%.2f", $0) } ?? "-"
+            let linked = CACurrentMediaTime() - lastReply < 2 ? (usb != nil ? "USB" : "Wi-Fi") : "NOT connected"
+            var lines = [String(format: " FPS %.0f   Detection %.1f ms", fps, ms),
+                         " Distance \(far) m " + (hipM != nil ? "(LiDAR)" : "(estimate)"),
+                         " Heat " + heat() + "   Laptop: " + linked]
+            if depthOutput != nil { lines.append(" LiDAR \(depthSize), joints \(measured)/33") }
+            lines.append(" " + warning)
+            report = lines.joined(separator: "\n")
+            if log.count < 3600 {
+                log.append(String(format: "%.0f,%.0f,%.1f,", begin, fps, ms) + "\(far),\(depthSize),\(measured),\(heat()),\(linked)")
+            }
+            // Too slow: switch to the smooth body
+            if style == 0, ms > 30 {
                 DispatchQueue.main.async { self.outline.selectedSegmentIndex = 1; self.changed() }
             }
             frames = 0
@@ -338,12 +534,28 @@ final class CameraController: UIViewController, AVCaptureVideoDataOutputSampleBu
         }
 
         DispatchQueue.main.async {
-            let path = UIBezierPath()
-            for p in points {
-                let s = self.preview.layerPointConverted(fromCaptureDevicePoint: p)
-                path.append(UIBezierPath(ovalIn: CGRect(x: s.x - 4, y: s.y - 4, width: 8, height: 8)))
+            let area = AVMakeRect(aspectRatio: CGSize(width: w, height: h), insideRect: self.view.bounds)
+            func spot(_ x: Float, _ y: Float) -> CGPoint {
+                CGPoint(x: area.minX + CGFloat(x) * area.width, y: area.minY + CGFloat(y) * area.height)
             }
-            self.dots.path = path.cgPath
+            let joints = UIBezierPath(), lines = UIBezierPath(), shape = UIBezierPath()
+            if points.count == 33 {
+                for i in 0..<33 where seen[i] > 0.5 {
+                    let s = spot(points[i].x, points[i].y)
+                    joints.append(UIBezierPath(ovalIn: CGRect(x: s.x - 4, y: s.y - 4, width: 8, height: 8)))
+                }
+                for (a, b) in [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24), (23, 24), (23, 25), (25, 27), (24, 26), (26, 28), (27, 31), (28, 32)] where seen[a] > 0.5 && seen[b] > 0.5 {
+                    lines.move(to: spot(points[a].x, points[a].y))
+                    lines.addLine(to: spot(points[b].x, points[b].y))
+                }
+            }
+            for i in grid.indices where grid[i] {
+                let s = spot(Float(i % 96) / 96, Float(i / 96) / 54)
+                shape.append(UIBezierPath(rect: CGRect(x: s.x, y: s.y, width: area.width / 96, height: area.height / 54)))
+            }
+            self.dots.path = joints.cgPath
+            self.bones.path = lines.cgPath
+            self.body.path = shape.cgPath
             if let report = report { self.stats.text = report }
         }
     }
